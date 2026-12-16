@@ -17,6 +17,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections import Counter
+from collections import Counter, deque
 
 PLUGIN = "0xarchiviste.herdr-memory-guard"
 MIB = 1024 * 1024
@@ -50,12 +51,13 @@ DEFAULTS = {
     "runaway_min_rss_mib": 4096,
     "runaway_growth_mib_per_second": 256,
     "codex_app_server_max_rss_mib": 8192,
+    "early_warning_available_percent": 30,
+    "early_warning_cooldown_seconds": 3600,
     "terminate_runaway": False,
     "herdr_timeout_seconds": 1,
     "max_cpu_percent": 2,
     "projects_root": "~/.herdr-projects",
     "managed_threads_only": True,
-    "protect_coordinators": True,
     "protected_panes": [],
     "protected_projects": [],
     "checkpoint_limit_mib": 256,
@@ -71,6 +73,7 @@ DEFAULTS = {
 DEPRECATED = {
     "idle_seconds": "hibernation now requires real memory pressure; there is no idle-only timer",
     "idle_budget_mib": "idle agents holding memory is not memory pressure",
+    "protect_coordinators": "coordinators are always protected",
 }
 # Herdr error codes that will not change by retrying with the same pane state.
 PERMANENT_CODES = {"confirmation_required"}
@@ -102,6 +105,14 @@ def fmt_percent(value):
     return f"{value:.1f}".rstrip("0").rstrip(".") + "%"
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -113,11 +124,7 @@ def atomic_json(path, data):
             out.flush()
             os.fsync(out.fileno())
         os.replace(name, path)
-        dfd = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        sync_directory(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -148,7 +155,8 @@ def config_load(path):
     for key in ("protected_panes", "protected_projects"):
         if any(not isinstance(x, str) for x in cfg[key]):
             raise GuardError(f"{key} must contain strings")
-    for key in ("available_percent", "recovery_percent", "host_available_percent", "host_recovery_percent"):
+    for key in ("available_percent", "recovery_percent", "host_available_percent", "host_recovery_percent",
+                "early_warning_available_percent"):
         if cfg[key] >= 100:
             raise GuardError(f"{key} must be below 100")
     if cfg["interval_seconds"] < 5 or cfg["quiet_seconds"] < 30:
@@ -370,6 +378,11 @@ def resume_args(kind, session):
     return [flags[kind], value]
 
 
+def is_coordinator(pane, coordinators):
+    group = (pane.get("tokens") or {}).get("hp_group", "").split("!")
+    return pane["pane_id"] in coordinators or (len(group) > 1 and group[1] == "0") or pane.get("name", "").startswith("hpc-")
+
+
 def protection(pane, record, coordinators, cfg):
     pid = pane["pane_id"]
     tokens = pane.get("tokens") or {}
@@ -378,8 +391,7 @@ def protection(pane, record, coordinators, cfg):
         return "focused"
     if pid in cfg["protected_panes"] or project in cfg["protected_projects"]:
         return "pinned"
-    group = tokens.get("hp_group", "").split("!")
-    if cfg["protect_coordinators"] and (pid in coordinators or (len(group) > 1 and group[1] == "0") or pane.get("name", "").startswith("hpc-")):
+    if is_coordinator(pane, coordinators):
         return "coordinator"
     if cfg["managed_threads_only"] and not record:
         return "unmanaged"
@@ -410,6 +422,84 @@ def linux_memory_sample():
     return {"available_percent": round(available, 2), "available_mib": round(values["MemAvailable"] / MIB),
             "swap_used_mib": round((values["SwapTotal"] - values["SwapFree"]) / MIB),
             "psi_some_avg10": psi}
+
+
+def read_oom_counter(server, boot, prior, proc_root=Path("/proc"), cgroup_root=Path("/sys/fs/cgroup")):
+    """Watch the cgroup of the authenticated Herdr socket peer, even if the peer exits."""
+    live = False
+    if server:
+        peer_boot, pid, start = server.split(":")
+        proc = read_proc(pid, root=proc_root, with_swap=False) if peer_boot == boot else None
+        live = proc is not None and proc.start == int(start)
+    try:
+        if live:
+            row = next((line for line in (proc_root / pid / "cgroup").read_text().splitlines()
+                        if line.startswith("0::/")), "")
+            group = row[3:]
+        else:
+            group = prior.get("cgroup", "")
+        if not group.startswith("/") or ".." in Path(group).parts:
+            return None
+        with (cgroup_root / group.lstrip("/") / "memory.events").open() as stream:
+            stat = os.fstat(stream.fileno())
+            identity = [stat.st_dev, stat.st_ino]
+            if not live and identity != prior.get("identity"):
+                return None
+            for line in stream:
+                name, value = line.split()
+                if name == "oom_kill":
+                    return {"cgroup": group, "identity": identity, "count": int(value)}
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def parse_oom_victim(message, timestamp, cgroup):
+    # Global OOM messages can name another cgroup. Use task_memcg (the
+    # victim's group), rather than oom_memcg (where reclaim was attempted).
+    match = re.search(r"(?:^|\s)oom-kill:.*?task_memcg=([^,]+),task=(.*?),pid=(\d+)(?:,|$)", message)
+    if match:
+        group, name, pid = match.groups()
+        if group == cgroup or group.startswith(cgroup.rstrip("/") + "/"):
+            return {"at": timestamp, "name": name, "pid": int(pid)}
+    return None
+
+
+def oom_victims(cgroup, since, until):
+    """Read recent kernel messages with bounded subprocess time and output."""
+    journal = ["journalctl", "-k", "-b", "--no-pager", "--output=json", "--lines=128",
+               "--grep=oom-kill:", f"--since=@{since:.6f}", f"--until=@{until:.6f}"]
+    victims = {}
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        output = subprocess.run(journal, capture_output=True, text=True, timeout=1, check=True).stdout
+        for line in output.splitlines():
+            try:
+                entry = json.loads(line)
+                stamp = int(entry["_SOURCE_REALTIME_TIMESTAMP"] if "_SOURCE_REALTIME_TIMESTAMP" in entry
+                            else entry["__REALTIME_TIMESTAMP"]) / 1_000_000
+                victim = parse_oom_victim(entry["MESSAGE"], stamp, cgroup)
+                if victim:
+                    victims[victim["pid"]] = victim
+            except (KeyError, TypeError, ValueError):
+                continue
+    if not victims:
+        # WSL may expose the kernel ring while its journal lacks kernel entries.
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            boot_wall = time.time() - float(Path("/proc/uptime").read_text().split()[0])
+            with tempfile.TemporaryFile() as output:
+                subprocess.run(["dmesg", "--color=never", "--time-format=raw"], stdout=output,
+                               stderr=subprocess.DEVNULL, timeout=1, check=True)
+                output.seek(0)
+                for line in output:
+                    match = re.match(rb"^\[\s*(\d+\.\d+)\]\s*(.*)", line)
+                    if not match:
+                        continue
+                    stamp = boot_wall + float(match[1])
+                    if since <= stamp <= until:
+                        victim = parse_oom_victim(os.fsdecode(match[2]), stamp, cgroup)
+                        if victim:
+                            victims[victim["pid"]] = victim
+    return sorted(victims.values(), key=lambda victim: victim["at"])
 
 
 def memory_sample(cfg, state):
@@ -602,7 +692,8 @@ def toml_string(value):
     return json.dumps(value, ensure_ascii=True)
 
 
-def write_inbox(projects_root, slug, subject, event, summary, *, lock_timeout=5):
+def write_inbox(projects_root, slug, subject, event, summary, *, lock_timeout=5,
+                item_id=None, created=None, staged=False, mark_staged=None):
     """Leave an item in a herdr-projects inbox, in its own file format (src/inbox.rs).
 
     The herdr-projects ticker announces unseen items to the coordinator only
@@ -611,7 +702,13 @@ def write_inbox(projects_root, slug, subject, event, summary, *, lock_timeout=5)
     project = Path(projects_root).expanduser() / slug
     if not slug or "/" in slug or slug.startswith(".") or not (project / "PROJECT.md").is_file():
         raise GuardError(f"Project {slug!r} not found for coordinator notification")
-    (project / "inbox").mkdir(exist_ok=True)
+    inbox = project / "inbox"
+    try:
+        inbox.mkdir()
+    except FileExistsError:
+        pass
+    else:
+        sync_directory(project)
     (project / ".state").mkdir(exist_ok=True)
     with (project / ".state/lock").open("a") as lock:
         deadline = time.monotonic() + lock_timeout
@@ -623,13 +720,34 @@ def write_inbox(projects_root, slug, subject, event, summary, *, lock_timeout=5)
                 if time.monotonic() >= deadline:
                     raise GuardError("herdr-projects project lock is busy")
                 time.sleep(0.05)
-        now = dt.datetime.now(dt.timezone.utc)
-        item_id = f"{now:%Y%m%dT%H%M%SZ}-memory-guard-{safe_subject(subject)}-mg{time.time_ns() % 10**12}"
+        now = dt.datetime.fromtimestamp(time.time() if created is None else created, dt.timezone.utc)
+        if item_id is None:
+            item_id = f"{now:%Y%m%dT%H%M%SZ}-memory-guard-{safe_subject(subject)}-mg{time.time_ns() % 10**12}"
         clean = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in summary)
         front = "".join(f"{key} = {toml_string(value)}\n" for key, value in [
             ("id", item_id), ("kind", "memory-guard"), ("subject", subject),
             ("created", f"{now:%Y-%m-%dT%H:%M:%SZ}"), ("summary", clean), ("event", event)])
-        path = project / "inbox" / f"{item_id}.md"
+        path = inbox / f"{item_id}.md"
+        if mark_staged is not None:
+            stage = path.with_name(f".{item_id}.pending")
+            if not staged:
+                # Persist the staging file before recording that it exists. An
+                # atomic rename consumes it when publishing, even if the inbox
+                # item is handled and eventually pruned before Guard restarts.
+                with stage.open("w") as out:
+                    out.write(f"+++\n{front}+++\n")
+                    os.fchmod(out.fileno(), 0o644)
+                    out.flush()
+                    os.fsync(out.fileno())
+                sync_directory(stage.parent)
+                mark_staged()
+            try:
+                os.replace(stage, path)
+            except FileNotFoundError:
+                if not staged or stage.exists():
+                    raise
+            sync_directory(path.parent)
+            return item_id
         fd, name = tempfile.mkstemp(prefix=".memory-guard-", dir=path.parent)
         try:
             with os.fdopen(fd, "w") as out:
@@ -640,6 +758,85 @@ def write_inbox(projects_root, slug, subject, event, summary, *, lock_timeout=5)
             if os.path.exists(name):
                 os.unlink(name)
     return item_id
+
+
+class NoticeQueue:
+    def __init__(self, directory):
+        self.path = directory / "notices.sqlite3"
+        self.lock = directory / "notices.lock"
+
+    @contextlib.contextmanager
+    def connect(self):
+        with contextlib.closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS notices (
+                event_key TEXT PRIMARY KEY, item_id TEXT NOT NULL UNIQUE, created REAL NOT NULL,
+                cooldown_key TEXT, payload TEXT, next_attempt REAL NOT NULL,
+                failures INTEGER NOT NULL DEFAULT 0, staged INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS notice_due ON notices(next_attempt) WHERE payload IS NOT NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS notice_cooldown ON notices(cooldown_key, created)")
+            yield db
+
+    def enqueue(self, key, root, slug, subject, event, summary, *, cooldown_key=None, cooldown=0):
+        key = json.dumps([key, str(Path(root).expanduser().absolute()), slug])
+        now = time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT item_id FROM notices WHERE event_key = ?", (key,)).fetchone()
+            if existing:
+                return existing[0]
+            if cooldown_key is not None and db.execute(
+                    "SELECT 1 FROM notices WHERE cooldown_key = ? AND created > ? LIMIT 1",
+                    (cooldown_key, now - cooldown)).fetchone():
+                return None
+            timestamp = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            item = f"{timestamp}-memory-guard-{hashlib.sha256(key.encode()).hexdigest()}"
+            payload = json.dumps([str(Path(root).expanduser().absolute()), slug, subject, event, summary])
+            db.execute("""INSERT INTO notices (event_key, item_id, created, cooldown_key, payload, next_attempt)
+                          VALUES (?, ?, ?, ?, ?, ?)""", (key, item, now, cooldown_key, payload, now))
+        return item
+
+    def pending(self):
+        if not self.path.exists():
+            return 0
+        with self.connect() as db:
+            return db.execute("SELECT count(*) FROM notices WHERE payload IS NOT NULL").fetchone()[0]
+
+    def flush(self):
+        if not self.path.exists():
+            return
+        with self.lock.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            with self.connect() as db:
+                rows = db.execute("""SELECT event_key, item_id, created, payload, failures, staged FROM notices
+                                     WHERE payload IS NOT NULL AND next_attempt <= ?
+                                     ORDER BY next_attempt LIMIT 32""", (time.time(),)).fetchall()
+            for key, item, created, payload, failures, staged in rows:
+                self.deliver(key, item, created, json.loads(payload), failures, staged)
+
+    def deliver(self, key, item, created, payload, failures, staged):
+        def mark_staged():
+            with self.connect() as db:
+                db.execute("UPDATE notices SET staged = 1 WHERE event_key = ?", (key,))
+
+        try:
+            write_inbox(*payload, lock_timeout=0, item_id=item, created=created, staged=staged, mark_staged=mark_staged)
+        except (GuardError, OSError) as exc:
+            with self.connect() as db:
+                delay = min(300, 5 * 2 ** min(failures, 6))
+                db.execute("UPDATE notices SET failures = ?, next_attempt = ?, last_error = ? WHERE event_key = ?",
+                           (failures + 1, time.time() + delay, str(exc)[:300], key))
+        else:
+            with self.connect() as db:
+                db.execute("UPDATE notices SET payload = NULL, last_error = NULL WHERE event_key = ?", (key,))
+
+    def delivered(self, item):
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM notices WHERE item_id = ? AND payload IS NULL", (item,)).fetchone() is not None
 
 
 def checkpoint_key(data):
@@ -732,6 +929,10 @@ class Guard:
         self.state_path = self.directory / "state.json"
         self.status_path = self.directory / "status.json"
         self.runaway_path = self.directory / "runaway.json"
+        self.idle_path = self.directory / "idle-candidates.json"
+        self.notices = NoticeQueue(self.directory)
+        self.server = read_json(self.state_path).get("server")
+        self.available_samples = deque()
         self.rss_samples = {}
         self.rss_sampled_at = 0
 
@@ -744,6 +945,16 @@ class Guard:
     def cycle(self, apply=False):
         with self.locked():
             return self._cycle(apply)
+
+    def publish_status(self, report=None):
+        with (self.directory / "status.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            latest = read_json(self.status_path) if report is None else report
+            pending = self.notices.pending()
+            if report is not None or latest.get("notices_pending") != pending:
+                latest["notices_pending"] = pending
+                atomic_json(self.status_path, latest)
+        return pending
 
     def runaway_cycle(self, apply=False, authorized=None):
         # Independent of the Herdr cycle lock, even during socket timeouts or checkpointing.
@@ -763,6 +974,8 @@ class Guard:
         events = previous.get("events", {})
         report = {"at": time.time(), "boot": boot, "memory": memory,
                   "pressure": pressure_level(memory, cfg, bool(previous.get("pressure"))), "events": {}}
+        active = apply and cfg["enabled"] and (authorized is None or authorized.is_set())
+        self.warn_early(cfg, report, previous, table, now, active)
         records, coordinators = None, None
         for proc in table.values():
             key = f"{proc.pid}:{proc.start}"
@@ -790,7 +1003,7 @@ class Guard:
                     event = {"pid": proc.pid, "at": time.time(), "reason": reason, "pane_id": None if shared else pane_id,
                              "project": (record or {}).get("project") if not shared else None, "notified": []}
                     report["events"][key] = event
-                if not apply or not cfg["enabled"] or (authorized is not None and not authorized.is_set()):
+                if not active:
                     continue
                 if shared:
                     event["outcome"] = "Shared app-server; alert only"
@@ -798,39 +1011,132 @@ class Guard:
                 elif record:
                     targets = {record["project"]: record.get("id") or "memory-guard"}
                     if reason and cfg["terminate_runaway"] and not event.get("signaled"):
+                        self.notify_runaway(cfg, event, targets, boot, key)
+                        self.notices.flush()
                         try:
                             self.signal_runaway(proc, binding, record, authorized)
                         except (GuardError, OSError, ValueError) as exc:
                             event["outcome"] = f"SIGTERM withheld: {str(exc)[:160]}"
                         else:
-                            event.update(signaled=True, outcome="SIGTERM sent", notified=[])
+                            event.update(signaled=True, outcome="SIGTERM sent", notified=[], notice_ids={})
                             self.audit(event | {"action": "runaway-sigterm"}, filename="runaway-audit.jsonl")
                 else:
                     project = coordinators.get(pane_id)
                     targets = {project: "memory-guard"} if project else {}
                     event.update(project=project, outcome="No managed worker binding; no signal sent")
-                if cfg["notify_coordinators"]:
-                    self.notify_runaway(cfg, event, targets)
+                self.notify_runaway(cfg, event, targets, boot, key)
             except (GuardError, OSError, ValueError):
                 # A process can exit between any two procfs reads.
                 continue
         self.rss_samples = {f"{p.pid}:{p.start}": p.rss for p in table.values()}
         self.rss_sampled_at = now
+        self.watch_oom(cfg, report, previous, apply)
+        if apply:
+            self.notices.flush()
+            for event in report["events"].values():
+                for slug, item in event.get("notice_ids", {}).items():
+                    if slug not in event["notified"] and self.notices.delivered(item):
+                        event["notified"].append(slug)
+            report["notices_pending"] = self.publish_status()
+        else:
+            report["notices_pending"] = self.notices.pending()
         atomic_json(self.runaway_path, report)
         return report
 
-    def notify_runaway(self, cfg, event, targets):
+    def notify_runaway(self, cfg, event, targets, boot, process_key):
+        if not cfg["notify_coordinators"]:
+            return
+        notice_ids = event.setdefault("notice_ids", {})
         for slug, subject in targets.items():
-            if slug in event["notified"]:
+            if slug in notice_ids or slug in event["notified"]:
                 continue
             summary = (f"Memory Guard detected PID {event['pid']}: {event['reason']}. "
                        f"{event.get('outcome', 'Observed; no signal sent')}.")
-            try:
-                write_inbox(cfg["projects_root"], slug, subject, "runaway memory process", summary, lock_timeout=0)
-            except (GuardError, OSError):
-                # A busy coordinator inbox must never stall the procfs monitor.
+            key = ["runaway", boot, process_key, bool(event.get("signaled"))]
+            notice_ids[slug] = self.notices.enqueue(key, cfg["projects_root"], slug, subject, "runaway memory process", summary)
+
+    def warn_early(self, cfg, report, previous, table, now, active):
+        available = report["memory"]["available_percent"]
+        warning_at = cfg["early_warning_available_percent"]
+        samples = self.available_samples
+        window = max(30, cfg["runaway_sample_seconds"] * 3)
+        while samples and samples[0][0] < now - window:
+            samples.popleft()
+        falling = bool(samples and max(sample[1] for sample in samples) - available >= 0.5)
+        samples.append((now, available))
+        episode = previous.get("early_episode")
+        if available >= max(warning_at, cfg["recovery_percent"]):
+            episode = None
+        in_warning_band = (cfg["available_percent"] <= available < warning_at and falling and not report["pressure"])
+        if in_warning_band and episode is None:
+            episode = time.time_ns()
+        report.update(early_episode=episode, early_warning=in_warning_band)
+        if not in_warning_band or not active or not cfg["notify_coordinators"]:
+            return
+        idle = read_json(self.idle_path)
+        age = report["at"] - idle.get("at", 0)
+        if not 0 <= age <= cfg["interval_seconds"] * 2:
+            return
+        for candidate in idle.get("candidates", []):
+            pid, start = candidate["process"]
+            proc = table.get(pid)
+            if (not proc or proc.start != start or candidate["pane_id"] in cfg["protected_panes"]
+                    or candidate["project"] in cfg["protected_projects"]
+                    or candidate["idle_seconds"] < cfg["pressure_idle_seconds"]
+                    or candidate["quiet_seconds"] < cfg["quiet_seconds"]
+                    or proc.rss / MIB < cfg["min_reclaim_mib"]):
                 continue
-            event["notified"].append(slug)
+            try:
+                if pane_binding(proc.pid) != (self.api.path, candidate["pane_id"]) or is_app_server(proc):
+                    continue
+            except (GuardError, OSError):
+                continue
+            process_key = [report["boot"], pid, start]
+            summary = (f"{candidate['thread']} ({proc.name} in pane {candidate['pane_id']}) has been idle for "
+                       f"{fmt_duration(candidate['idle_seconds'])}. Linux MemAvailable is {fmt_percent(available)} "
+                       f"and falling, below the {fmt_percent(warning_at)} warning threshold. "
+                       "Memory Guard may hibernate idle workers if memory pressure develops. "
+                       "This warning did not signal or hibernate the worker.")
+            self.notices.enqueue(["early", episode, process_key], cfg["projects_root"], candidate["project"],
+                                 candidate["thread"], "early memory pressure warning", summary,
+                                 cooldown_key=json.dumps(process_key), cooldown=cfg["early_warning_cooldown_seconds"])
+
+    def watch_oom(self, cfg, report, previous, apply):
+        prior = previous.get("oom", {})
+        sampled_at = time.time()
+        sample = read_oom_counter(self.server, report["boot"], prior)
+        report["oom"] = prior
+        if sample is None:
+            return
+        report["oom_kill"] = sample["count"]
+        if not apply:
+            return
+        now = time.time()
+        same = sample["identity"] == prior.get("identity") and sample["count"] >= prior["count"]
+        sample.update(sampled_at=sampled_at, generation=prior["generation"] if same else time.time_ns())
+        if same and sample["count"] > prior["count"]:
+            victims = oom_victims(sample["cgroup"], prior["sampled_at"], now)
+            first = prior["count"] + 1
+            known = len(victims) == sample["count"] - prior["count"]
+            for count in range(first, sample["count"] + 1):
+                key = f"{report['boot']}-{sample['generation']}-{count}"
+                audit_path = self.directory / "oom-events" / f"{key}.json"
+                incident = read_json(audit_path)
+                if not incident:
+                    victim = victims[count - first] if known else None
+                    incident = {"action": "oom-kill", "detected_at": now, "oom_kill": count,
+                                "cgroup": sample["cgroup"], "victim": victim}
+                    atomic_json(audit_path, incident)
+                if cfg["notify_coordinators"]:
+                    victim = incident["victim"]
+                    stamp = dt.datetime.fromtimestamp(victim["at"] if victim else incident["detected_at"], dt.timezone.utc)
+                    when = stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+                    detail = f"{victim['name']} (PID {victim['pid']}) was killed at {when}." if victim else (
+                        f"Detected at {when}; the kernel log did not identify a matching victim.")
+                    self.notices.enqueue(["oom", key], cfg["projects_root"], "herdr-dash", "memory-guard",
+                                         "Herdr cgroup OOM kill",
+                                         f"Herdr server cgroup oom_kill reached {count}. {detail}")
+        report["oom"] = sample
 
     def signal_runaway(self, proc, binding, expected_record, authorized):
         if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
@@ -886,6 +1192,7 @@ class Guard:
         self.api.timeout = cfg["herdr_timeout_seconds"]
         now = time.time()
         server = self.api.server_identity()
+        self.server = server
         state = read_json(self.state_path)
         if state.get("server") != server or state.get("observation_version") != 3:
             state = {"server": server, "observation_version": 3, "observations": {}, "failures": {}}
@@ -921,7 +1228,7 @@ class Guard:
             reason = protection(pane, record, coordinators, cfg)
             shell_candidate = bool(cfg["close_resolved_shells"] and record and record.get("status") == "resolved"
                                    and not pane.get("agent") and not pane.get("focused") and pid not in cfg["protected_panes"]
-                                   and record["project"] not in cfg["protected_projects"] and pid not in coordinators)
+                                   and record["project"] not in cfg["protected_projects"] and not is_coordinator(pane, coordinators))
             if reason and not shell_candidate:
                 note(pane, record, "protected", reason)
                 continue
@@ -1048,6 +1355,19 @@ class Guard:
                   "protected": dict(protected), "thread_state_errors": thread_errors,
                   "ignored_settings": ignored_settings(self.config_path),
                   "candidates": candidates, "actions": [], "hibernated": hibernated, "decisions": []}
+        if apply:
+            idle_candidates = []
+            if not pressure and not socket_stalled:
+                for candidate in candidates:
+                    if candidate["action"] != "hibernate" or not candidate["project"] or not candidate["thread"]:
+                        continue
+                    scope = scopes[candidate["pane_id"]][2]
+                    agent = min((proc for proc in scope.values() if proc.name == candidate["agent"]),
+                                key=lambda proc: (proc.start, proc.pid))
+                    idle_candidates.append({key: candidate[key] for key in (
+                        "pane_id", "project", "thread", "idle_seconds", "quiet_seconds")} |
+                                           {"process": [agent.pid, agent.start]})
+            atomic_json(self.idle_path, {"at": now, "candidates": idle_candidates})
         if apply and cfg["enabled"] and not socket_stalled:
             for c in [c for c in candidates if c["ready"]][:cfg["max_actions_per_cycle"]]:
                 pid = c["pane_id"]
@@ -1073,7 +1393,7 @@ class Guard:
             report["hibernated"] = self.registry()
         report["decisions"] = list(decisions.values())
         atomic_json(self.state_path, state)
-        atomic_json(self.status_path, report)
+        self.publish_status(report)
         return report
 
     # --- hibernated registry (read by coordinators' tools and dashboards) -------
@@ -1110,10 +1430,13 @@ class Guard:
         return shlex.join(["python3", str(Path(__file__).resolve()), "resume", "--pane", pane_id, "--socket", self.api.path,
                            "--config-dir", str(self.config_dir), "--state-dir", str(self.state_dir)])
 
-    def notify(self, cfg, record, event, summary):
+    def notify(self, cfg, record, event, summary, key):
         if not cfg["notify_coordinators"] or not record or not record.get("project"):
             return None
-        return write_inbox(cfg["projects_root"], record["project"], record.get("id") or "memory-guard", event, summary)
+        item = self.notices.enqueue(key, cfg["projects_root"], record["project"], record.get("id") or "memory-guard", event, summary)
+        self.notices.flush()
+        self.publish_status()
+        return item if self.notices.delivered(item) else None
 
     def after_action(self, result, candidate, evidence, cfg):
         pane, record = evidence[0], evidence[1]
@@ -1140,8 +1463,8 @@ class Guard:
             summary = (f"{thread}: its empty shell pane {pid} was closed by Memory Guard. Reason: {candidate['reason']}. "
                        f"Checkpoint with recent scrollback: {result['checkpoint']}")
         try:
-            result["notified"] = self.notify(cfg, record, event, summary)
-        except (GuardError, OSError) as exc:
+            result["notified"] = self.notify(cfg, record, event, summary, [event, result["checkpoint"]])
+        except (GuardError, OSError, sqlite3.Error) as exc:
             result["notify_error"] = str(exc)
 
     def reclaim(self, candidate, evidence, cfg, coordinators, server):
@@ -1159,7 +1482,8 @@ class Guard:
         current = self.observe_pane(self.api.call("pane.get", pane_id=pid)["pane"])
         if identity(current) != identity(pane) or activity(current) != activity(pane):
             raise GuardError("Pane became active or its occupant changed")
-        if current.get("focused") or pid in latest_cfg["protected_panes"] or (record or {}).get("project") in latest_cfg["protected_projects"]:
+        if (current.get("focused") or pid in latest_cfg["protected_panes"] or is_coordinator(current, latest_coordinators)
+                or (record or {}).get("project") in latest_cfg["protected_projects"]):
             raise GuardError("Pane is now focused or protected")
         if candidate["action"] == "hibernate":
             reason = protection(current, record, latest_coordinators, latest_cfg)
@@ -1198,6 +1522,11 @@ class Guard:
             if current.get("focused") or identity(current) != identity(pane) or activity(current) != activity(pane):
                 raise GuardError("Pane changed while checkpointing")
             if candidate["action"] == "close-resolved-shell":
+                latest = config_load(self.config_path)
+                records, coordinators = project_records(latest["projects_root"], self.api.path)
+                if (not latest["enabled"] or records.get(pid) != record or is_coordinator(current, coordinators)
+                        or pid in latest["protected_panes"] or record["project"] in latest["protected_projects"]):
+                    raise GuardError("Resolved pane became protected before closing")
                 # Never close a shell with even one background descendant.
                 if len(descendants(info["shell_pid"], process_table())) != 1:
                     raise GuardError("Shell acquired a background job")
@@ -1208,8 +1537,12 @@ class Guard:
                     final = self.observe_pane(self.api.call("pane.get", pane_id=pid)["pane"])
                     if final.get("focused") or identity(final) != identity(pane) or activity(final) != activity(pane):
                         raise GuardError("Pane changed before signaling")
-                    if not config_load(self.config_path)["enabled"]:
+                    latest = config_load(self.config_path)
+                    if not latest["enabled"]:
                         raise GuardError("Automatic reclamation is paused")
+                    records, coordinators = project_records(latest["projects_root"], self.api.path)
+                    if records.get(pid) != record or protection(final, record, coordinators, latest):
+                        raise GuardError("Pane became protected before signaling")
                 result = terminate_scope(scope, roots, validate=validate_before_signal)
                 result.update(pane_id=pid, action="hibernate", checkpoint=str(checkpoint),
                               estimated_rss_mib=candidate["rss_mib"], estimated_swap_mib=candidate["swap_mib"])
@@ -1322,8 +1655,9 @@ class Guard:
                      else "herdr has not yet confirmed the native session id; check the pane")
             try:
                 result["notified"] = self.notify(config_load(self.config_path), record, "resumed by Memory Guard",
-                                                 f"{thread} ({kind} in pane {pane_id}) was resumed with {shlex.join([kind, *args])}; {check}.")
-            except (GuardError, OSError) as exc:
+                                                 f"{thread} ({kind} in pane {pane_id}) was resumed with {shlex.join([kind, *args])}; {check}.",
+                                                 ["resume", str(path), saved["resumed"]["at"]])
+            except (GuardError, OSError, sqlite3.Error) as exc:
                 result["notify_error"] = str(exc)
             self.audit({"action": "resume", "pane_id": pane_id, "thread": record.get("id"), "session_verified": verified})
             return result
@@ -1430,7 +1764,7 @@ def monitor_runaways(guard, stop, authorized):
             interval = config_load(guard.config_path)["runaway_sample_seconds"]
             guard.runaway_cycle(apply=True, authorized=authorized)
             last_error = None
-        except (GuardError, OSError, ValueError) as exc:
+        except (GuardError, OSError, ValueError, sqlite3.Error) as exc:
             if str(exc) != last_error:
                 last_error = str(exc)
                 print(f"memory-guard: procfs monitor: {exc}", file=sys.stderr, flush=True)
@@ -1467,7 +1801,7 @@ def run_daemon(guard):
                         print(f"memory-guard: {a['action']} {a['pane_id']} ({who}): {outcome}. Reason: {a.get('reason')}", flush=True)
                 except Exception as exc:
                     # Preserve procfs monitoring and the last positive plugin check across socket outages.
-                    atomic_json(guard.status_path, {"at": time.time(), "error": str(exc)})
+                    guard.publish_status({"at": time.time(), "error": str(exc)})
                     print(f"memory-guard: {exc}", file=sys.stderr, flush=True)
                 time.sleep(interval)
         finally:
@@ -1504,7 +1838,8 @@ def main():
         print(json.dumps(service(guard, args.command)))
     elif args.command == "status":
         print(json.dumps({"config": config_load(guard.config_path), "state_dir": str(guard.directory),
-                          "latest": read_json(guard.status_path), "runaways": read_json(guard.runaway_path)}, indent=2))
+                          "latest": read_json(guard.status_path), "runaways": read_json(guard.runaway_path),
+                          "notices_pending": guard.notices.pending()}, indent=2))
     elif args.command == "resume":
         if not args.pane:
             raise GuardError("Provide --pane or invoke Resume in a hibernated pane")
@@ -1531,6 +1866,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (GuardError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (GuardError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"memory-guard: {exc}", file=sys.stderr)
         sys.exit(1)

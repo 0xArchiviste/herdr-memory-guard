@@ -300,6 +300,18 @@ class CycleTests(unittest.TestCase):
         self.assertIn("no memory pressure", d["reason"])
         self.assertIn("28.9%", d["reason"])
 
+    def test_headroom_cycle_exposes_verified_idle_worker_to_early_monitor(self):
+        self.memory["available_percent"] = 35
+        self.cycle(1000, True)
+        self.cycle(1031, True)
+        report = self.cycle(1062, True)
+        self.assertFalse(report["actions"])
+        candidate, = g.read_json(self.guard.idle_path)["candidates"]
+        self.assertEqual(candidate["thread"], "t-0001")
+        self.assertEqual(candidate["process"], [101, self.table[101].start])
+        self.assertGreaterEqual(candidate["idle_seconds"], self.cfg["pressure_idle_seconds"])
+        self.assertGreaterEqual(candidate["quiet_seconds"], self.cfg["quiet_seconds"])
+
     def test_pressure_action_logs_threshold_and_numbers(self):
         self.cycle(1000)
         with patch.object(g, "terminate_scope", return_value={"status": "hibernated"}):

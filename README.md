@@ -20,7 +20,7 @@ Installation starts in observation mode. Enabling automatic reclamation is persi
 * Every decision carries a human-readable reason naming the threshold and the numbers, for example `memory pressure: Linux MemAvailable 9.8% (9210 MiB) is below 20%; agent idle 2h05m, quiet 3m; frees ~850 MiB`. The reason is stored in the status file, the audit log, the checkpoint, and the journal.
 * Under pressure, hibernates a supported agent that has been idle for 30 minutes and quiet (no terminal output, agent state change, or CPU above 2% of one CPU) for three minutes of continuous observation.
 * Never stops an agent that is:
-  * a project coordinator (protected by default);
+  * a project coordinator;
   * on a thread that is waiting on the user: Herdr Projects groups *waiting on you*, *ready for review* and *landing*, an unacknowledged report, an open pull request, an open question or permission prompt, or an agent that reported it is waiting;
   * on a thread that is working, or that worked within the last hour (`recent_work_seconds`);
   * focused, pinned, unmanaged, or without a verifiable native session ID.
@@ -36,7 +36,9 @@ A failed action is not retried every cycle. Transient failures back off exponent
 
 ### Coordinators keep context
 
-After a hibernation, a pane close, or a resume, the guard leaves an item in that project's Herdr Projects inbox (`kind = "memory-guard"`) with the thread ID, the reason, the checkpoint path, the exact `guard.py resume` command, and the native fallback (for example `cd <worktree> && claude --resume <session>`). The Herdr Projects ticker announces new inbox items only to an idle coordinator with an empty input box, so the guard never types into a busy agent. Set `notify_coordinators` to false to turn this off.
+After a hibernation, a pane close, or a resume, the guard queues an item for that project's Herdr Projects inbox (`kind = "memory-guard"`). Hibernation notices include the thread ID, reason, checkpoint, and resume commands. The Herdr Projects ticker announces new inbox items only to an idle coordinator with an empty input box.
+
+All Memory Guard notices are recorded in a durable outbox before delivery. Failed writes retry without an attempt limit, with backoff from five seconds up to five minutes. A stable event ID and atomic publication prevent duplicate items across retries and restarts, even if the coordinator already handled the notice. `status.json` and the `status` command show `notices_pending`. Setting `notify_coordinators` to false stops new notices; previously queued notices still drain when the monitor runs.
 
 Currently hibernated panes are listed in `hibernated.json` next to `status.json`, with project, thread, agent, session ID, reason, checkpoint, and both resume commands. Dashboards can read it; an entry disappears once the pane runs an agent again.
 
@@ -50,7 +52,13 @@ A separate monitor samples Linux memory, PSI, and same-user Claude, Codex, and O
 
 With the guard enabled, a runaway worker generates an inbox item for its project coordinator, including when Herdr has no native session ID for that pane. A shared app-server alert goes to coordinators bound to this Herdr session. The monitor tracks one alert of each outcome per process and coordinator while the process lives. `status` exposes the latest procfs sample and detected processes under `runaways`.
 
-With `terminate_runaway: true`, a rapidly growing managed worker can receive one SIGTERM via pidfd even during active work. The guard rechecks the foreground terminal, Herdr pane and socket IDs, exact thread directory, and current project records before signaling. Coordinators, pinned panes, and protected projects are excluded. Runaway termination has no hibernation checkpoint or automatic resume. Shared app-servers are alert-only because their launcher metadata cannot identify every client, which may include a coordinator or a protected project.
+With the default `terminate_runaway: false`, the runaway path only observes and alerts. Ordinary pressure-based idle hibernation remains controlled by `enabled`. With `terminate_runaway: true`, a rapidly growing managed worker can receive one SIGTERM via pidfd even during active work. The guard rechecks the foreground terminal, Herdr pane and socket IDs, exact thread directory, and current project records before signaling. Coordinators, pinned panes, and protected projects are excluded. Runaway termination has no hibernation checkpoint or automatic resume. Shared app-servers are alert-only because their launcher metadata cannot identify every client, which may include a coordinator or a protected project.
+
+### Early warning and kernel OOM reporting
+
+The guard can warn a coordinator before ordinary pressure begins. It looks for Linux `MemAvailable` below the warning threshold and falling by at least 0.5 percentage points over the latest 30 seconds at the default cadence. It uses recent ordinary-cycle evidence that a managed worker already meets the idle and quiet thresholds. Warnings send no signal. The guard queues at most one warning per worker per pressure episode, and applies the cooldown across episodes. A new episode can start after available memory reaches the higher of the warning and recovery thresholds. Choose a warning threshold above `available_percent` to leave room for advance notice.
+
+The monitor reads the Herdr server's cgroup v2 `memory.events` and tracks `oom_kill`. The first read establishes a baseline. An increase writes a local audit entry under `oom-events/` and queues a notice to the `herdr-dash` project. The notice includes the kernel timestamp and victim when available and otherwise gives the detection time. Kernel log access improves attribution; counter detection also works without kernel log permissions. [Linux cgroup v2 memory events](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)
 
 ## Resume and control
 
@@ -83,7 +91,7 @@ Edit `config.json` in the directory printed by:
 herdr plugin config-dir 0xarchiviste.herdr-memory-guard
 ```
 
-Only override settings you want to change; defaults are in `guard.py:DEFAULTS`. The `enable` action writes all defaults for convenience. Useful settings include `pressure_idle_seconds`, `recent_work_seconds`, `max_actions_per_cycle`, `protected_panes`, `protected_projects`, `failure_backoff_seconds`, `notify_coordinators`, and `herdr_projects_bin`. Unknown or malformed settings stop automatic actions. The old `idle_seconds` and `idle_budget_mib` settings are accepted but ignored (the dry run lists them), because idle time and idle memory alone are no longer reasons to act. Setting `managed_threads_only` to false also admits supported idle agents outside Projects, but coordinator protection remains on by default.
+Only override settings you want to change; defaults are in `guard.py:DEFAULTS`. The `enable` action writes all defaults for convenience. Useful settings include `pressure_idle_seconds`, `recent_work_seconds`, `max_actions_per_cycle`, `protected_panes`, `protected_projects`, `failure_backoff_seconds`, `notify_coordinators`, and `herdr_projects_bin`. Unknown or malformed settings stop automatic actions. The old `idle_seconds`, `idle_budget_mib`, and `protect_coordinators` settings are accepted for compatibility. Coordinators are always protected. Setting `managed_threads_only` to false also admits supported idle agents outside Projects.
 
 Linux pressure starts below 20% available memory and clears above 25%; Windows pressure starts below 15% and clears above 20%. Up to three ordinary actions are permitted per cycle. An idle process tree must stay below 2% of one CPU during quiet observation. The monitor itself is limited by systemd to 128 MiB and 10% of one CPU. Idle hibernation polls every 30 seconds, and Windows memory is sampled every two minutes. Quiet observations reset when the Herdr server restarts.
 
@@ -93,12 +101,14 @@ Linux pressure starts below 20% available memory and clears above 25%; Windows p
 | `runaway_min_rss_mib` | `4096` | Minimum RSS in MiB for a growth alert. |
 | `runaway_growth_mib_per_second` | `256` | RSS growth threshold in MiB per second. |
 | `codex_app_server_max_rss_mib` | `8192` | Shared Codex app-server RSS alert threshold in MiB. |
+| `early_warning_available_percent` | `30` | Warn eligible idle workers' coordinators below this Linux available-memory percentage while memory is falling and ordinary pressure has yet to begin. |
+| `early_warning_cooldown_seconds` | `3600` | Minimum interval between warnings for the same worker across episodes. |
 | `terminate_runaway` | `false` | Allow SIGTERM for a verified runaway worker. |
 | `herdr_timeout_seconds` | `1` | End-to-end socket I/O timeout in seconds. Maximum 5. Manual agent start retains a 10-second timeout. |
 
-Herdr responses are capped at 2 MiB. On an observation timeout the idle cycle skips further pane RPCs. A timeout during reclamation ends the cycle's action attempts.
+Herdr responses are capped at 2 MiB. On an observation timeout the idle cycle skips further pane RPCs. A timeout during reclamation ends the cycle's action attempts. For a loaded host where Herdr regularly hits the 1-second default, start with `"herdr_timeout_seconds": 3`. The procfs monitor uses no Herdr requests.
 
-State is stored in `HERDR_PLUGIN_STATE_DIR` when invoked through Herdr, otherwise `~/.local/state/herdr-memory-guard`. Each socket has a separate directory containing `status.json`, `state.json`, `runaway.json`, `hibernated.json`, bounded audit logs, and `checkpoints/`. These files can contain private paths, terminal output, and session IDs. Directories are private and checkpoint files are mode 0600. They are never uploaded. The plugin makes no network requests. Coordinator notifications are files in the local Herdr Projects folder.
+State is stored in `HERDR_PLUGIN_STATE_DIR` when invoked through Herdr, otherwise `~/.local/state/herdr-memory-guard`. Each socket has a separate directory containing `status.json`, `state.json`, `runaway.json`, `hibernated.json`, the `notices.sqlite3` outbox, bounded action logs, `oom-events/`, and `checkpoints/`. These files can contain private paths, terminal output, and session IDs. Directories are private and checkpoint files are mode 0600. They are never uploaded. The plugin makes no network requests. Coordinator notifications are files in the local Herdr Projects folder.
 
 Checkpoint storage is bounded at 256 MiB / 1,000 checkpoints. When the limit is reached, cleanup stops with an error; recovery history is never silently deleted. Archive checkpoints yourself if you want to free that budget. Existing data and git worktrees are never deleted by this plugin.
 

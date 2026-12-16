@@ -1,4 +1,5 @@
 import dataclasses
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -128,7 +129,7 @@ class RunawayTests(unittest.TestCase):
         self.assertTrue(event["signaled"])
         os.pidfd_open.assert_called_once_with(self.proc.pid)
         self.assertEqual(send.call_args.args[1], signal.SIGTERM)
-        self.assertIn("SIGTERM sent", self.inbox()[0].read_text())
+        self.assertTrue(any("SIGTERM sent" in item.read_text() for item in self.inbox()))
         self.cycle(110, 7000)
         send.assert_called_once()
 
@@ -191,6 +192,161 @@ class RunawayTests(unittest.TestCase):
         with self.assertRaisesRegex(g.GuardError, "contains a shared"):
             g.terminate_scope({worker.pid: worker, daemon.pid: daemon}, [worker.pid])
         send.assert_not_called()
+
+    def test_high_and_falling_warns_an_idle_worker_once_per_episode_with_cooldown(self):
+        self.config["pressure_idle_seconds"] = 7200
+        self.config["early_warning_cooldown_seconds"] = 60
+        signal_runaway = self.start_patch(self.guard, "signal_runaway")
+        memory = g.linux_memory_sample
+
+        def sample(at, available):
+            memory.return_value = memory.return_value | {"available_percent": available}
+            g.atomic_json(self.guard.idle_path, {"at": at, "candidates": [
+                {"pane_id": self.pane, "project": "demo", "thread": "t-0001", "process": [500, 5],
+                 "idle_seconds": 8000, "quiet_seconds": 360},
+            ]})
+            with patch.object(g.time, "time", return_value=at):
+                return self.cycle(at, 5000)
+
+        self.assertFalse(sample(100, 31)["early_warning"])
+        first = sample(105, 29)
+        self.assertTrue(first["early_warning"])
+        self.assertFalse(first["pressure"])
+        self.assertIn("idle for 2h13m", self.inbox()[0].read_text())
+        self.assertEqual(sample(110, 28)["early_episode"], first["early_episode"])
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertIsNone(sample(115, 31)["early_episode"])
+        sample(120, 29)
+        self.assertEqual(len(self.inbox()), 1)
+        sample(170, 31)
+        sample(175, 29)
+        self.assertEqual(len(self.inbox()), 2)
+        signal_runaway.assert_not_called()
+
+    def test_notice_survives_inbox_failure_and_victim_exit(self):
+        self.cycle(100, 3000)
+        project = self.root / "projects/demo"
+        with (project / ".state/lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.cycle(105, 5000)
+        self.assertFalse(self.inbox())
+        self.assertEqual(g.read_json(self.guard.status_path)["notices_pending"], 1)
+        # Restart with no matching PID and let the persisted queue retry.
+        restarted = g.Guard(self.guard.api, self.guard.config_dir, self.guard.state_dir)
+        with patch.object(g, "process_table", return_value={}), patch.object(g.time, "time", return_value=time.time() + 10):
+            restarted.runaway_cycle(apply=True)
+            restarted.runaway_cycle(apply=True)
+        self.assertEqual(g.read_json(restarted.status_path)["notices_pending"], 0)
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_oom_baseline_and_growth_audit_and_notify_dash(self):
+        self.project("herdr-dash", "dash:p1")
+        sample = {"identity": [3, 4], "count": 1, "cgroup": "/herdr.slice/server.service"}
+        counter = self.start_patch(g, "read_oom_counter", return_value=sample)
+        victim = {"name": "codex", "pid": 872, "at": 180}
+        log = self.start_patch(g, "oom_victims", return_value=[victim])
+        root = self.guard.directory / "oom-events"
+        self.assertEqual(self.cycle(100, 3000)["oom_kill"], 1)
+        self.assertFalse(list(root.glob("*.json")))
+        counter.return_value = sample | {"count": 2}
+        self.cycle(105, 3000, apply=False)
+        self.assertFalse(list(root.glob("*.json")))
+        self.cycle(110, 3000)
+        self.cycle(115, 3000)
+        self.assertEqual(len(list(root.glob("*.json"))), 1)
+        self.assertEqual(g.read_json(next(root.glob("*.json")))["victim"], victim)
+        self.assertIn("codex (PID 872) was killed at 1970-01-01 00:03:00 UTC", self.inbox("herdr-dash")[0].read_text())
+        self.assertFalse(self.inbox())
+        log.assert_called_once()
+        # Counter replacement starts a baseline. A subsequent rise still
+        # produces a notice even when the kernel log identifies no victim.
+        counter.return_value = sample | {"identity": [3, 5], "count": 0}
+        self.cycle(120, 3000)
+        self.assertEqual(len(self.inbox("herdr-dash")), 1)
+        counter.return_value = counter.return_value | {"count": 1}
+        log.return_value = []
+        self.cycle(125, 3000)
+        self.assertEqual(len(self.inbox("herdr-dash")), 2)
+        self.assertTrue(any("did not identify a matching victim" in item.read_text() for item in self.inbox("herdr-dash")))
+
+
+class NoticeQueueTests(unittest.TestCase):
+    def test_commit_after_inbox_item_was_handled_and_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "demo"
+            project.mkdir()
+            (project / "PROJECT.md").touch()
+            queue = g.NoticeQueue(root)
+            item = queue.enqueue("event", root, "demo", "t-0001", "test", "summary")
+            original = g.write_inbox
+
+            def published_then_interrupted(*args, **kwargs):
+                original(*args, **kwargs)
+                handled = project / "inbox/done"
+                handled.mkdir()
+                path = handled / f"{item}.md"
+                (project / "inbox" / path.name).rename(path)
+                path.unlink()
+                raise RuntimeError("process stopped after publication")
+
+            with patch.object(g, "write_inbox", side_effect=published_then_interrupted):
+                with self.assertRaisesRegex(RuntimeError, "stopped after publication"):
+                    queue.flush()
+            self.assertEqual(queue.pending(), 1)
+            restarted = g.NoticeQueue(root)
+            restarted.flush()
+            self.assertEqual(restarted.pending(), 0)
+            self.assertEqual(restarted.enqueue("event", root, "demo", "t-0001", "test", "summary"), item)
+            restarted.flush()
+            self.assertFalse(list((project / "inbox").glob("*.md")))
+
+    def test_retry_reuses_the_stage_if_inbox_rename_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "demo"
+            project.mkdir()
+            (project / "PROJECT.md").touch()
+            queue = g.NoticeQueue(root)
+            item = queue.enqueue("event", root, "demo", "t-0001", "test", "summary")
+            with patch.object(g.os, "replace", side_effect=PermissionError("write failed")):
+                queue.flush()
+            self.assertEqual(queue.pending(), 1)
+            inbox = project / "inbox"
+            self.assertTrue((inbox / f".{item}.pending").exists())
+            with patch.object(g.time, "time", return_value=time.time() + 10):
+                g.NoticeQueue(root).flush()
+            self.assertEqual(queue.pending(), 0)
+            self.assertEqual(list(inbox.glob("*.md")), [inbox / f"{item}.md"])
+
+
+class OOMSourceTests(unittest.TestCase):
+    def test_reads_peer_cgroup_and_keeps_watching_same_inode_after_peer_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            peer = root / "proc/12"
+            peer.mkdir(parents=True)
+            (peer / "cgroup").write_text("0::/herdr/server\n")
+            cgroup = root / "cgroup"
+            events = cgroup / "herdr/server/memory.events"
+            events.parent.mkdir(parents=True)
+            events.write_text("oom 1\noom_kill 1\noom_group_kill 0\n")
+            with patch.object(g, "read_proc", return_value=Mock(start=8)):
+                first = g.read_oom_counter("boot:12:8", "boot", {}, root / "proc", cgroup)
+            self.assertEqual(first["count"], 1)
+            events.write_text("oom 2\noom_kill 2\n")
+            with patch.object(g, "read_proc", return_value=None):
+                second = g.read_oom_counter("boot:12:8", "boot", first, root / "proc", cgroup)
+            self.assertEqual(second["count"], 2)
+            self.assertIsNone(g.read_oom_counter(None, "boot", first | {"identity": [-1, -1]}, root / "proc", cgroup))
+
+    def test_kernel_log_matches_victim_group_and_keeps_actual_timestamp(self):
+        records = [{"__REALTIME_TIMESTAMP": "100500000", "MESSAGE":
+                    f"oom-kill:constraint=CONSTRAINT_NONE,task_memcg={group},task=codex,pid={pid},uid=1000"}
+                   for group, pid in [("/other", 10), ("/herdr/server/worker", 21)]]
+        with patch.object(g.subprocess, "run", return_value=Mock(stdout="\n".join(map(json.dumps, records)))):
+            self.assertEqual(g.oom_victims("/herdr/server", 100, 101),
+                             [{"at": 100.5, "name": "codex", "pid": 21}])
 
 
 class SocketTests(unittest.TestCase):
