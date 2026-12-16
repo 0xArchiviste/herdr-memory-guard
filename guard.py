@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from collections import Counter
@@ -29,6 +30,8 @@ PLUGIN = "0xarchiviste.herdr-memory-guard"
 MIB = 1024 * 1024
 SAFE_STATES = {"idle", "done"}
 SHELLS = {"bash", "zsh", "fish", "sh", "dash"}
+AGENTS = {"claude", "codex", "opencode"}
+RPC_MAX_BYTES = 2 * MIB
 DEFAULTS = {
     "enabled": False,
     "interval_seconds": 30,
@@ -43,6 +46,12 @@ DEFAULTS = {
     "host_available_percent": 15,
     "host_recovery_percent": 20,
     "psi_some_avg10": 10,
+    "runaway_sample_seconds": 5,
+    "runaway_min_rss_mib": 4096,
+    "runaway_growth_mib_per_second": 256,
+    "codex_app_server_max_rss_mib": 8192,
+    "terminate_runaway": False,
+    "herdr_timeout_seconds": 1,
     "max_cpu_percent": 2,
     "projects_root": "~/.herdr-projects",
     "managed_threads_only": True,
@@ -72,9 +81,10 @@ ELIGIBLE_GROUPS = {"idle", "resolved"}
 
 
 class GuardError(RuntimeError):
-    def __init__(self, message, permanent=False):
+    def __init__(self, message, permanent=False, code=None):
         super().__init__(message)
         self.permanent = permanent
+        self.code = code
 
 
 def fmt_duration(seconds):
@@ -143,6 +153,8 @@ def config_load(path):
             raise GuardError(f"{key} must be below 100")
     if cfg["interval_seconds"] < 5 or cfg["quiet_seconds"] < 30:
         raise GuardError("Minimum interval is 5 seconds; minimum quiet observation is 30 seconds")
+    if cfg["runaway_sample_seconds"] < 1 or cfg["herdr_timeout_seconds"] > 5:
+        raise GuardError("Runaway sampling must be at least 1 second; Herdr calls are capped at 5 seconds")
     if not cfg["herdr_projects_bin"]:
         raise GuardError("herdr_projects_bin must not be empty")
     if cfg["failure_backoff_max_seconds"] < cfg["failure_backoff_seconds"]:
@@ -163,27 +175,42 @@ def ignored_settings(path):
 class API:
     def __init__(self, path):
         self.path = str(Path(path).expanduser().absolute())
+        self.timeout = DEFAULTS["herdr_timeout_seconds"]
 
     def call(self, method, **params):
         request_id = "memory-guard"
+        # Native resume lets Herdr wait up to eight seconds for the shell.
+        timeout = 10 if method == "agent.start" else self.timeout
+        deadline = time.monotonic() + timeout
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(10)
+            conn.settimeout(timeout)
             conn.connect(self.path)
+            conn.settimeout(remaining_time(deadline))
             conn.sendall(json.dumps({"id": request_id, "method": method, "params": params}).encode() + b"\n")
-            with conn.makefile("rb") as stream:
-                line = stream.readline(8 * MIB + 1)
-            if len(line) > 8 * MIB:
-                raise GuardError("Oversize Herdr response")
+            line = bytearray()
+            while True:
+                conn.settimeout(remaining_time(deadline))
+                chunk = conn.recv(min(65536, RPC_MAX_BYTES + 1 - len(line)))
+                if not chunk:
+                    raise GuardError(f"Incomplete Herdr response for {method}")
+                end = chunk.find(b"\n")
+                line.extend(chunk if end < 0 else chunk[:end])
+                if len(line) > RPC_MAX_BYTES:
+                    raise GuardError("Oversize Herdr response")
+                if end >= 0:
+                    break
         result = json.loads(line)
-        if result.get("id") != request_id or "error" in result:
+        if not isinstance(result, dict):
+            raise GuardError(f"Invalid Herdr response for {method}")
+        if result.get("id") != request_id or "error" in result or "result" not in result:
             error = result.get("error", "invalid response")
             code = error.get("code") if isinstance(error, dict) else None
-            raise GuardError(f"Herdr {method} failed: {error}", permanent=code in PERMANENT_CODES)
+            raise GuardError(f"Herdr {method} failed: {str(error)[:300]}", permanent=code in PERMANENT_CODES, code=code)
         return result["result"]
 
     def server_identity(self):
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(5)
+            conn.settimeout(self.timeout)
             conn.connect(self.path)
             pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != os.getuid():
@@ -194,7 +221,14 @@ class API:
         return f"{Path('/proc/sys/kernel/random/boot_id').read_text().strip()}:{pid}:{proc.start}"
 
 
-@dataclasses.dataclass(frozen=True)
+def remaining_time(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Herdr call timed out")
+    return remaining
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class Proc:
     pid: int
     ppid: int
@@ -205,9 +239,11 @@ class Proc:
     rss: int
     swap: int
     name: str
+    tty: int = 0
+    foreground: int = 0
 
 
-def read_proc(pid, root=Path("/proc")):
+def read_proc(pid, root=Path("/proc"), *, with_swap=True, names=None):
     try:
         folder = root / str(pid)
         if folder.stat().st_uid != os.getuid():
@@ -215,23 +251,25 @@ def read_proc(pid, root=Path("/proc")):
         raw = (folder / "stat").read_text()
         end = raw.rindex(")")
         name, fields = raw[raw.index("(") + 1:end], raw[end + 2:].split()
-        if fields[0] == "Z":
+        if fields[0] == "Z" or (names is not None and name not in names):
             return None
-        status = (folder / "status").read_text()
-        swap = re.search(r"^VmSwap:\s+(\d+)", status, re.M)
+        swap = None
+        if with_swap:
+            swap = re.search(r"^VmSwap:\s+(\d+)", (folder / "status").read_text(), re.M)
         return Proc(int(pid), int(fields[1]), int(fields[2]), int(fields[3]),
                     int(fields[19]), int(fields[11]) + int(fields[12]),
                     int(fields[21]) * os.sysconf("SC_PAGE_SIZE"),
-                    int(swap[1]) * 1024 if swap else 0, name)
+                    int(swap[1]) * 1024 if swap else 0, name, int(fields[4]), int(fields[5]))
     except (OSError, ValueError, IndexError):
         return None
 
 
-def process_table():
+def process_table(*, with_swap=True, names=None):
     table = {}
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit() and (proc := read_proc(int(entry.name))):
-            table[proc.pid] = proc
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if entry.name.isdigit() and (proc := read_proc(int(entry.name), with_swap=with_swap, names=names)):
+                table[proc.pid] = proc
     return table
 
 
@@ -275,7 +313,7 @@ def parse_time(value):
         return None
 
 
-def project_records(root, socket_path):
+def project_records(root, socket_path, *, strict=False):
     # coordinators: pane id -> project slug (membership tests work like a set).
     records, coordinators = {}, {}
     root = Path(root).expanduser()
@@ -284,6 +322,8 @@ def project_records(root, socket_path):
             continue
         try:
             binding = read_json(project / ".state/coordinator.json")
+            if not isinstance(binding, dict):
+                raise ValueError("Invalid project coordinator binding")
             if binding.get("socket") != socket_path:
                 continue
             if binding.get("pane_id"):
@@ -295,11 +335,15 @@ def project_records(root, socket_path):
                         continue
                     record["project"] = project.name
                     record["record_path"] = str(file)
+                    if strict and record["pane_id"] in records:
+                        raise GuardError("Conflicting project thread records for pane")
                     records[record["pane_id"]] = record
                 except (OSError, ValueError):
-                    continue
+                    if strict:
+                        raise
         except (OSError, ValueError):
-            continue
+            if strict:
+                raise
     return records, coordinators
 
 
@@ -352,7 +396,7 @@ def protection(pane, record, coordinators, cfg):
     return ""
 
 
-def memory_sample(cfg, state):
+def linux_memory_sample():
     values = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         key, value = line.split(":", 1)
@@ -360,7 +404,16 @@ def memory_sample(cfg, state):
     available = 100 * values["MemAvailable"] / values["MemTotal"]
     psi = 0.0
     with contextlib.suppress(OSError, ValueError):
-        psi = float(re.search(r"some avg10=([\d.]+)", Path("/proc/pressure/memory").read_text())[1])
+        sample = re.search(r"^some avg10=([\d.]+)", Path("/proc/pressure/memory").read_text(), re.M)
+        if sample:
+            psi = float(sample[1])
+    return {"available_percent": round(available, 2), "available_mib": round(values["MemAvailable"] / MIB),
+            "swap_used_mib": round((values["SwapTotal"] - values["SwapFree"]) / MIB),
+            "psi_some_avg10": psi}
+
+
+def memory_sample(cfg, state):
+    memory = linux_memory_sample()
     host = state.get("host_sample", {})
     now = time.time()
     if cfg["sample_windows_host"] and now - host.get("at", 0) >= 120 and "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower():
@@ -371,13 +424,67 @@ def memory_sample(cfg, state):
                 out = subprocess.run([str(exe), "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, timeout=8, check=True)
                 total, free = map(int, out.stdout.strip().split(","))
                 host = {"at": now, "available_percent": free / total * 100}
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except (OSError, ValueError, ZeroDivisionError, subprocess.SubprocessError):
                 host = {"at": now, "error": "Windows memory sample unavailable"}
         state["host_sample"] = host
     host_percent = host.get("available_percent") if now - host.get("at", 0) < 300 else None
-    return {"available_percent": round(available, 2), "available_mib": round(values["MemAvailable"] / MIB),
-            "swap_used_mib": round((values["SwapTotal"] - values["SwapFree"]) / MIB),
-            "psi_some_avg10": psi, "host_available_percent": host_percent}
+    return memory | {"host_available_percent": host_percent}
+
+
+def proc_args(pid, file):
+    """Read a bounded prefix of procfs's NUL-delimited argv or environment."""
+    with open(f"/proc/{pid}/{file}", "rb") as stream:
+        return stream.read(65536).split(b"\0")[:-1]
+
+
+def pane_binding(pid):
+    wanted = {b"HERDR_SOCKET_PATH", b"HERDR_PANE_ID"}
+    values = {}
+    for item in proc_args(pid, "environ"):
+        key, _, value = item.partition(b"=")
+        if key in wanted:
+            if key in values:
+                return None, None
+            values[key] = os.fsdecode(value)
+    return values.get(b"HERDR_SOCKET_PATH"), values.get(b"HERDR_PANE_ID")
+
+
+def is_app_server(proc):
+    if proc.name != "codex":
+        return False
+    args = proc_args(proc.pid, "cmdline")
+    if not args:
+        raise GuardError("Codex command line unavailable")
+    return args[1:2] == [b"app-server"]
+
+
+def runaway_reason(proc, prior, elapsed, cfg):
+    if proc.name == "codex" and proc.rss >= cfg["codex_app_server_max_rss_mib"] * MIB and is_app_server(proc):
+        return f"Codex app-server RSS {proc.rss / MIB:.0f} MiB reached its {cfg['codex_app_server_max_rss_mib']:g} MiB cap"
+    if prior is None or proc.rss < cfg["runaway_min_rss_mib"] * MIB or not 0 < elapsed <= 3 * cfg["runaway_sample_seconds"]:
+        return ""
+    rate = (proc.rss - prior) / MIB / elapsed
+    if rate < cfg["runaway_growth_mib_per_second"]:
+        return ""
+    return (f"{proc.name} RSS {proc.rss / MIB:.0f} MiB grew {rate:.0f} MiB/s "
+            f"(threshold {cfg['runaway_growth_mib_per_second']:g} MiB/s)")
+
+
+def foreground_worker(proc, binding, record):
+    """Verify pane ownership from the live foreground tty and its Herdr shell."""
+    if not proc.tty or proc.pgrp != proc.foreground or not record:
+        return False
+    shell = read_proc(proc.session, with_swap=False)
+    if (not shell or shell.pid == proc.pid or shell.name not in SHELLS or shell.tty != proc.tty
+            or shell.foreground != proc.pgrp or pane_binding(shell.pid) != binding):
+        return False
+    parent = read_proc(shell.ppid, with_swap=False)
+    if not parent or parent.name != "herdr" or parent.start > shell.start:
+        return False
+    # The tty session, matching shell environment and exact recorded directory
+    # guard against inherited pane tags on detached or unrelated processes.
+    cwd = record.get("worktree_path") or record.get("cwd")
+    return bool(cwd and os.path.isabs(cwd) and os.readlink(f"/proc/{proc.pid}/cwd") == os.path.realpath(cwd))
 
 
 def pressure_level(memory, cfg, previous):
@@ -439,7 +546,7 @@ def thread_states(cfg, slugs):
             continue
         try:
             out = subprocess.run([exe, "--root", str(Path(cfg["projects_root"]).expanduser()), "thread", "list", slug, "--json"],
-                                 capture_output=True, text=True, timeout=20, check=True)
+                                 capture_output=True, text=True, timeout=3, check=True)
             data = json.loads(out.stdout)
             if not isinstance(data, list):
                 raise ValueError("unexpected thread list output")
@@ -495,7 +602,7 @@ def toml_string(value):
     return json.dumps(value, ensure_ascii=True)
 
 
-def write_inbox(projects_root, slug, subject, event, summary):
+def write_inbox(projects_root, slug, subject, event, summary, *, lock_timeout=5):
     """Leave an item in a herdr-projects inbox, in its own file format (src/inbox.rs).
 
     The herdr-projects ticker announces unseen items to the coordinator only
@@ -507,13 +614,13 @@ def write_inbox(projects_root, slug, subject, event, summary):
     (project / "inbox").mkdir(exist_ok=True)
     (project / ".state").mkdir(exist_ok=True)
     with (project / ".state/lock").open("a") as lock:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + lock_timeout
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() > deadline:
+                if time.monotonic() >= deadline:
                     raise GuardError("herdr-projects project lock is busy")
                 time.sleep(0.05)
         now = dt.datetime.now(dt.timezone.utc)
@@ -561,11 +668,11 @@ def prune_checkpoints(directory, apply=False):
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
-            groups.setdefault(checkpoint_key(data), []).append((path, data))
+            groups.setdefault(checkpoint_key(data), []).append((path, checkpoint_succeeded(data)))
     remove = []
     for items in groups.values():
-        last_success = max((i for i, (_, d) in enumerate(items) if checkpoint_succeeded(d)), default=-1)
-        failed = [i for i, (_, d) in enumerate(items) if not checkpoint_succeeded(d)]
+        last_success = max((i for i, (_, success) in enumerate(items) if success), default=-1)
+        failed = [i for i, (_, success) in enumerate(items) if not success]
         for i in failed:
             if i != failed[-1] or i < last_success:
                 remove.append(items[i][0])
@@ -590,6 +697,10 @@ def render(report):
         lines.append("Ignored settings: " + ", ".join(report["ignored_settings"]))
     if report.get("thread_state_errors"):
         lines.append("Thread state errors: " + "; ".join(f"{k}: {v}" for k, v in report["thread_state_errors"].items()))
+    if report.get("error"):
+        lines.append(f"Herdr observation unavailable: {report['error']}")
+    for event in report.get("runaways", {}).get("events", {}).values():
+        lines.append(f"RUNAWAY PID {event['pid']}: {event['reason']}. {event.get('outcome', 'Observed')}")
     lines.append(f"{len(report['decisions'])} panes ({report['agents']} agents); "
                  f"protected by rule: " + ", ".join(f"{k} {v}" for k, v in sorted(report["protected"].items(), key=lambda kv: -kv[1])))
     lines.append("")
@@ -620,6 +731,9 @@ class Guard:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state_path = self.directory / "state.json"
         self.status_path = self.directory / "status.json"
+        self.runaway_path = self.directory / "runaway.json"
+        self.rss_samples = {}
+        self.rss_sampled_at = 0
 
     @contextlib.contextmanager
     def locked(self):
@@ -630,6 +744,124 @@ class Guard:
     def cycle(self, apply=False):
         with self.locked():
             return self._cycle(apply)
+
+    def runaway_cycle(self, apply=False, authorized=None):
+        # Independent of the Herdr cycle lock, even during socket timeouts or checkpointing.
+        with (self.directory / "runaway.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._runaway_cycle(apply, authorized)
+
+    def _runaway_cycle(self, apply, authorized):
+        cfg = config_load(self.config_path)
+        memory = linux_memory_sample()
+        table = process_table(with_swap=False, names=AGENTS)
+        now = time.monotonic()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        previous = read_json(self.runaway_path)
+        if previous.get("boot") != boot:
+            previous = {}
+        events = previous.get("events", {})
+        report = {"at": time.time(), "boot": boot, "memory": memory,
+                  "pressure": pressure_level(memory, cfg, bool(previous.get("pressure"))), "events": {}}
+        records, coordinators = None, None
+        for proc in table.values():
+            key = f"{proc.pid}:{proc.start}"
+            event = events.get(key)
+            if event:
+                report["events"][key] = event
+            try:
+                reason = runaway_reason(proc, self.rss_samples.get(key), now - self.rss_sampled_at, cfg)
+                if not reason and not event:
+                    continue
+                shared = is_app_server(proc)
+                try:
+                    binding = pane_binding(proc.pid)
+                except OSError:
+                    if not shared:
+                        continue
+                    binding = (None, None)
+                socket_path, pane_id = binding
+                if socket_path != self.api.path and not (shared and socket_path is None):
+                    continue
+                if records is None:
+                    records, coordinators = project_records(cfg["projects_root"], self.api.path)
+                record = records.get(pane_id)
+                if event is None:
+                    event = {"pid": proc.pid, "at": time.time(), "reason": reason, "pane_id": None if shared else pane_id,
+                             "project": (record or {}).get("project") if not shared else None, "notified": []}
+                    report["events"][key] = event
+                if not apply or not cfg["enabled"] or (authorized is not None and not authorized.is_set()):
+                    continue
+                if shared:
+                    event["outcome"] = "Shared app-server; alert only"
+                    targets = {slug: "memory-guard" for slug in coordinators.values()}
+                elif record:
+                    targets = {record["project"]: record.get("id") or "memory-guard"}
+                    if reason and cfg["terminate_runaway"] and not event.get("signaled"):
+                        try:
+                            self.signal_runaway(proc, binding, record, authorized)
+                        except (GuardError, OSError, ValueError) as exc:
+                            event["outcome"] = f"SIGTERM withheld: {str(exc)[:160]}"
+                        else:
+                            event.update(signaled=True, outcome="SIGTERM sent", notified=[])
+                            self.audit(event | {"action": "runaway-sigterm"}, filename="runaway-audit.jsonl")
+                else:
+                    project = coordinators.get(pane_id)
+                    targets = {project: "memory-guard"} if project else {}
+                    event.update(project=project, outcome="No managed worker binding; no signal sent")
+                if cfg["notify_coordinators"]:
+                    self.notify_runaway(cfg, event, targets)
+            except (GuardError, OSError, ValueError):
+                # A process can exit between any two procfs reads.
+                continue
+        self.rss_samples = {f"{p.pid}:{p.start}": p.rss for p in table.values()}
+        self.rss_sampled_at = now
+        atomic_json(self.runaway_path, report)
+        return report
+
+    def notify_runaway(self, cfg, event, targets):
+        for slug, subject in targets.items():
+            if slug in event["notified"]:
+                continue
+            summary = (f"Memory Guard detected PID {event['pid']}: {event['reason']}. "
+                       f"{event.get('outcome', 'Observed; no signal sent')}.")
+            try:
+                write_inbox(cfg["projects_root"], slug, subject, "runaway memory process", summary, lock_timeout=0)
+            except (GuardError, OSError):
+                # A busy coordinator inbox must never stall the procfs monitor.
+                continue
+            event["notified"].append(slug)
+
+    def signal_runaway(self, proc, binding, expected_record, authorized):
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            raise GuardError("Linux pidfd support is required")
+        fd = os.pidfd_open(proc.pid)
+        try:
+            cfg = config_load(self.config_path)
+            if not cfg["enabled"] or not cfg["terminate_runaway"] or (authorized is not None and not authorized.is_set()):
+                raise GuardError("Runaway signaling is disabled")
+            socket_path, pane_id = binding
+            if socket_path != self.api.path or not pane_id or pane_id in cfg["protected_panes"]:
+                raise GuardError("Pane is protected or belongs to another Herdr session")
+            records, coordinators = project_records(cfg["projects_root"], self.api.path, strict=True)
+            record = records.get(pane_id)
+            if (not record or record != expected_record or not record.get("id") or pane_id in coordinators
+                    or record["project"] in cfg["protected_projects"]):
+                raise GuardError("Pane is protected or the managed thread binding changed")
+            current = read_proc(proc.pid, with_swap=False)
+            if (not current or (current.start, current.name) != (proc.start, proc.name)
+                    or current.rss < cfg["runaway_min_rss_mib"] * MIB or is_app_server(current)
+                    or pane_binding(current.pid) != binding or not foreground_worker(current, binding, record)):
+                raise GuardError("Process is no longer a verified runaway foreground worker")
+            tree = descendants(current.pid, process_table(with_swap=False))
+            if any(is_app_server(child) for child in tree.values() if child.pid != current.pid):
+                raise GuardError("Worker hosts a shared Codex app-server")
+            latest = config_load(self.config_path)
+            if (latest != cfg or (authorized is not None and not authorized.is_set())):
+                raise GuardError("Runaway signaling policy changed")
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
 
     def observe_pane(self, pane, agent=None):
         pane = dict(pane)
@@ -651,6 +883,7 @@ class Guard:
 
     def _cycle(self, apply):
         cfg = config_load(self.config_path)
+        self.api.timeout = cfg["herdr_timeout_seconds"]
         now = time.time()
         server = self.api.server_identity()
         state = read_json(self.state_path)
@@ -697,6 +930,7 @@ class Guard:
         threads, thread_errors = thread_states(cfg, slugs) if slugs else ({}, {})
 
         observations, candidates, scopes, signatures = {}, [], {}, {}
+        socket_stalled = False
         for pane, record, shell_candidate in admitted:
             pid = pane["pane_id"]
             live = threads.get((record["project"], record.get("id"))) if record else None
@@ -715,12 +949,22 @@ class Guard:
                         else f"next attempt in {fmt_duration(failure['next_at'] - now)}")
                 note(pane, record, "backoff", f"{failure['count']} failed attempt(s), last: {failure['error']}; {wait}", "backoff")
                 continue
+            if socket_stalled:
+                note(pane, record, "protected", "Herdr socket timed out earlier this cycle")
+                continue
             try:
                 info = self.api.call("pane.process_info", pane_id=pid)["process_info"]
                 pane = self.observe_pane(pane, agents.get(pid))
             except (GuardError, OSError) as exc:
+                socket_stalled = isinstance(exc, TimeoutError)
+                if getattr(exc, "code", None) == "pane_not_found":
+                    delay = backoff(state["failures"], pid, signatures[pid], now, cfg, exc, "observation")
+                    note(pane, record, "backoff", f"Pane not found; next attempt in {fmt_duration(delay)}")
+                    continue
                 note(pane, record, "protected", f"process info unavailable: {str(exc)[:120]}", "process info unavailable")
                 continue
+            if failure and failure.get("phase") == "observation":
+                state["failures"].pop(pid)
             if shell_candidate:
                 shell = table.get(info.get("shell_pid"))
                 tree = descendants(shell.pid, table) if shell else {}
@@ -804,7 +1048,7 @@ class Guard:
                   "protected": dict(protected), "thread_state_errors": thread_errors,
                   "ignored_settings": ignored_settings(self.config_path),
                   "candidates": candidates, "actions": [], "hibernated": hibernated, "decisions": []}
-        if apply and cfg["enabled"]:
+        if apply and cfg["enabled"] and not socket_stalled:
             for c in [c for c in candidates if c["ready"]][:cfg["max_actions_per_cycle"]]:
                 pid = c["pane_id"]
                 try:
@@ -813,11 +1057,9 @@ class Guard:
                     self.after_action(result, c, scopes[pid], cfg)
                     decisions[pid].update(decision="closed" if c["action"] == "close-resolved-shell" else "hibernated")
                 except (GuardError, OSError, ValueError) as exc:
-                    count = state["failures"].get(pid, {}).get("count", 0) + 1
+                    socket_stalled = isinstance(exc, TimeoutError)
                     permanent = getattr(exc, "permanent", False)
-                    delay = min(cfg["failure_backoff_max_seconds"], cfg["failure_backoff_seconds"] * 2 ** (count - 1))
-                    state["failures"][pid] = {"count": count, "error": str(exc)[:300], "at": now, "next_at": now + delay,
-                                              "permanent": permanent, "signature": signatures[pid]}
+                    delay = backoff(state["failures"], pid, signatures[pid], now, cfg, exc, "action")
                     result = {"pane_id": pid, "action": c["action"], "project": c["project"], "thread": c["thread"],
                               "reason": c["reason"], "error": str(exc),
                               "retry": "not until the pane or thread changes" if permanent else f"in {fmt_duration(delay)}"}
@@ -826,6 +1068,8 @@ class Guard:
                 report["actions"].append(result)
                 # Treat ambiguous partial actions as consumed; reobserve before any retry.
                 state["observations"].pop(pid, None)
+                if socket_stalled:
+                    break
             report["hibernated"] = self.registry()
         report["decisions"] = list(decisions.values())
         atomic_json(self.state_path, state)
@@ -1017,8 +1261,8 @@ class Guard:
         atomic_json(path, data)
         return path
 
-    def audit(self, result):
-        path = self.directory / "audit.jsonl"
+    def audit(self, result, filename="audit.jsonl"):
+        path = self.directory / filename
         if path.exists() and path.stat().st_size > 2 * MIB:
             os.replace(path, path.with_suffix(".previous.jsonl"))
         with path.open("a") as out:
@@ -1033,6 +1277,7 @@ class Guard:
 
     def resume(self, pane_id, verify_seconds=15):
         with self.locked():
+            self.api.timeout = config_load(self.config_path)["herdr_timeout_seconds"]
             path, saved = None, None
             for choice in sorted((self.directory / "checkpoints").glob("*.json"), reverse=True):
                 data = read_json(choice)
@@ -1104,10 +1349,20 @@ def failure_signature(pane, record, live):
     return [identity(pane), pane.get("agent_status"), (record or {}).get("status"), (live or {}).get("group_token")]
 
 
+def backoff(failures, pane_id, signature, now, cfg, exc, phase):
+    count = failures.get(pane_id, {}).get("count", 0) + 1
+    delay = min(cfg["failure_backoff_max_seconds"], cfg["failure_backoff_seconds"] * 2 ** min(count - 1, 32))
+    failures[pane_id] = {"count": count, "error": str(exc)[:300], "at": now, "next_at": now + delay,
+                         "permanent": getattr(exc, "permanent", False), "signature": signature, "phase": phase}
+    return delay
+
+
 def terminate_scope(scope, roots, validate=None):
     """Bind pidfds BEFORE signaling. Never use killpg, a PID-only fallback, or SIGKILL."""
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise GuardError("Linux pidfd support is required; no unsafe PID fallback")
+    if any(is_app_server(proc) for proc in scope.values()):
+        raise GuardError("Foreground scope contains a shared Codex app-server")
     fds = {}
     try:
         for pid, expected in scope.items():
@@ -1166,6 +1421,60 @@ def service(guard, action):
     return {"service": unit, "action": action}
 
 
+def monitor_runaways(guard, stop, authorized):
+    last_error = None
+    while not stop.is_set():
+        start = time.monotonic()
+        interval = DEFAULTS["runaway_sample_seconds"]
+        try:
+            interval = config_load(guard.config_path)["runaway_sample_seconds"]
+            guard.runaway_cycle(apply=True, authorized=authorized)
+            last_error = None
+        except (GuardError, OSError, ValueError) as exc:
+            if str(exc) != last_error:
+                last_error = str(exc)
+                print(f"memory-guard: procfs monitor: {exc}", file=sys.stderr, flush=True)
+        stop.wait(max(0.1, interval - (time.monotonic() - start)))
+
+
+def run_daemon(guard):
+    with (guard.directory / "daemon.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        stop, authorized = threading.Event(), threading.Event()
+        monitor = threading.Thread(target=monitor_runaways, args=(guard, stop, authorized), daemon=True)
+        monitor.start()
+        try:
+            with contextlib.suppress(GuardError, OSError, ValueError):
+                removed = guard.prune(apply=True)["remove"]
+                if removed:
+                    print(f"memory-guard: pruned {len(removed)} duplicate checkpoints of attempts that changed nothing", flush=True)
+            while True:
+                interval = DEFAULTS["interval_seconds"]
+                try:
+                    cfg = config_load(guard.config_path)
+                    interval = cfg["interval_seconds"]
+                    guard.api.timeout = cfg["herdr_timeout_seconds"]
+                    if not plugin_enabled(guard.api):
+                        return
+                    authorized.set()
+                    report = guard.cycle(apply=True)
+                    for a in report["actions"]:
+                        who = "/".join(x for x in (a.get("project"), a.get("thread")) if x) or "unmanaged"
+                        outcome = f"FAILED: {a['error']} (retry {a['retry']})" if "error" in a else a.get("status", "done")
+                        print(f"memory-guard: {a['action']} {a['pane_id']} ({who}): {outcome}. Reason: {a.get('reason')}", flush=True)
+                except Exception as exc:
+                    # Preserve procfs monitoring and the last positive plugin check across socket outages.
+                    atomic_json(guard.status_path, {"at": time.time(), "error": str(exc)})
+                    print(f"memory-guard: {exc}", file=sys.stderr, flush=True)
+                time.sleep(interval)
+        finally:
+            authorized.clear()
+            stop.set()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["once", "run", "start", "stop", "enable", "pause", "status", "protect", "unprotect", "resume", "prune-checkpoints"])
@@ -1194,44 +1503,29 @@ def main():
     elif args.command in {"start", "stop"}:
         print(json.dumps(service(guard, args.command)))
     elif args.command == "status":
-        print(json.dumps({"config": config_load(guard.config_path), "state_dir": str(guard.directory), "latest": read_json(guard.status_path)}, indent=2))
+        print(json.dumps({"config": config_load(guard.config_path), "state_dir": str(guard.directory),
+                          "latest": read_json(guard.status_path), "runaways": read_json(guard.runaway_path)}, indent=2))
     elif args.command == "resume":
         if not args.pane:
             raise GuardError("Provide --pane or invoke Resume in a hibernated pane")
         print(json.dumps(guard.resume(args.pane)))
     elif args.command == "once":
-        report = guard.cycle(args.apply)
+        runaways = guard.runaway_cycle(args.apply)
+        try:
+            report = guard.cycle(args.apply)
+        except (GuardError, OSError, ValueError) as exc:
+            cfg = config_load(guard.config_path)
+            report = {"at": time.time(), "enabled": cfg["enabled"], "apply": args.apply,
+                      "memory": runaways["memory"], "pressure": runaways["pressure"],
+                      "headroom": headroom(runaways["memory"], cfg), "error": str(exc), "agents": 0,
+                      "protected": {}, "decisions": [], "actions": []}
+        report["runaways"] = runaways
         print(json.dumps(report, indent=2) if args.json else render(report))
     elif args.command == "prune-checkpoints":
         # Dry run unless --apply; never removes successful hibernation records.
         print(json.dumps(guard.prune(args.apply), indent=2))
     else:
-        # One daemon per session; one cycle lock also excludes manual invocations.
-        with (guard.directory / "daemon.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            with contextlib.suppress(GuardError, OSError, ValueError):
-                removed = guard.prune(apply=True)["remove"]
-                if removed:
-                    print(f"memory-guard: pruned {len(removed)} duplicate checkpoints of attempts that changed nothing", flush=True)
-            while True:
-                try:
-                    if not plugin_enabled(guard.api):
-                        return
-                    report = guard.cycle(apply=True)
-                    for a in report["actions"]:
-                        who = "/".join(x for x in (a.get("project"), a.get("thread")) if x) or "unmanaged"
-                        outcome = f"FAILED: {a['error']} (retry {a['retry']})" if "error" in a else a.get("status", "done")
-                        print(f"memory-guard: {a['action']} {a['pane_id']} ({who}): {outcome}. Reason: {a.get('reason')}", flush=True)
-                    interval = config_load(guard.config_path)["interval_seconds"]
-                except Exception as exc:
-                    # Fail closed; preserve the last good state and retry without any cleanup.
-                    atomic_json(guard.status_path, {"at": time.time(), "error": str(exc)})
-                    print(f"memory-guard: {exc}", file=sys.stderr, flush=True)
-                    interval = 30
-                time.sleep(interval)
+        run_daemon(guard)
 
 
 if __name__ == "__main__":

@@ -393,6 +393,21 @@ class CycleTests(unittest.TestCase):
         self.pane["terminal_id"] = "term_new"
         self.assertNotEqual(self.decision(self.cycle(200000))["decision"], "backoff")
 
+    def test_missing_pane_process_info_backs_off_and_retries(self):
+        original = self.call
+        attempt = Mock(side_effect=g.GuardError("pane disappeared", code="pane_not_found"))
+        self.api.call.side_effect = lambda m, **kw: attempt() if m == "pane.process_info" else original(m, **kw)
+        self.assertEqual(self.decision(self.cycle(1000))["decision"], "backoff")
+        self.cycle(1299)
+        attempt.assert_called_once()
+        self.assertEqual(self.decision(self.cycle(1300))["decision"], "backoff")
+        self.cycle(1899)
+        self.assertEqual(attempt.call_count, 2)
+        attempt.side_effect = None
+        attempt.return_value = {"process_info": self.info}
+        self.assertEqual(self.decision(self.cycle(1900))["decision"], "watching")
+        self.assertEqual(g.read_json(self.guard.state_path)["failures"], {})
+
     def test_transient_failure_backs_off_exponentially_and_reuses_checkpoint(self):
         self.cycle(1000)
         with patch.object(g, "terminate_scope", side_effect=g.GuardError("Pane changed before signaling")) as terminate:
