@@ -300,6 +300,18 @@ class CycleTests(unittest.TestCase):
         self.assertIn("no memory pressure", d["reason"])
         self.assertIn("28.9%", d["reason"])
 
+    def test_headroom_cycle_exposes_verified_idle_worker_to_early_monitor(self):
+        self.memory["available_percent"] = 35
+        self.cycle(1000, True)
+        self.cycle(1031, True)
+        report = self.cycle(1062, True)
+        self.assertFalse(report["actions"])
+        candidate, = g.read_json(self.guard.idle_path)["candidates"]
+        self.assertEqual(candidate["thread"], "t-0001")
+        self.assertEqual(candidate["process"], [101, self.table[101].start])
+        self.assertGreaterEqual(candidate["idle_seconds"], self.cfg["pressure_idle_seconds"])
+        self.assertGreaterEqual(candidate["quiet_seconds"], self.cfg["quiet_seconds"])
+
     def test_pressure_action_logs_threshold_and_numbers(self):
         self.cycle(1000)
         with patch.object(g, "terminate_scope", return_value={"status": "hibernated"}):
@@ -392,6 +404,21 @@ class CycleTests(unittest.TestCase):
         # A changed pane occupant clears the give-up.
         self.pane["terminal_id"] = "term_new"
         self.assertNotEqual(self.decision(self.cycle(200000))["decision"], "backoff")
+
+    def test_missing_pane_process_info_backs_off_and_retries(self):
+        original = self.call
+        attempt = Mock(side_effect=g.GuardError("pane disappeared", code="pane_not_found"))
+        self.api.call.side_effect = lambda m, **kw: attempt() if m == "pane.process_info" else original(m, **kw)
+        self.assertEqual(self.decision(self.cycle(1000))["decision"], "backoff")
+        self.cycle(1299)
+        attempt.assert_called_once()
+        self.assertEqual(self.decision(self.cycle(1300))["decision"], "backoff")
+        self.cycle(1899)
+        self.assertEqual(attempt.call_count, 2)
+        attempt.side_effect = None
+        attempt.return_value = {"process_info": self.info}
+        self.assertEqual(self.decision(self.cycle(1900))["decision"], "watching")
+        self.assertEqual(g.read_json(self.guard.state_path)["failures"], {})
 
     def test_transient_failure_backs_off_exponentially_and_reuses_checkpoint(self):
         self.cycle(1000)
